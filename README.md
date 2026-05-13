@@ -1,0 +1,2 @@
+# loags
+Lostark group setting
