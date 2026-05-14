@@ -1,8 +1,22 @@
 const STORAGE_KEY = "loags.raidGroup.v1";
+const STORAGE_BACKUP_KEY = "loags.raidGroup.backup.v1";
 const API_KEY_STORAGE_KEY = "loags.lostarkApiKey.v1";
+const API_KEY_BACKUP_STORAGE_KEY = "loags.lostarkApiKey.backup.v1";
+const API_KEY_DB_KEY = "loags.lostarkApiKey.indexedDb.v1";
+const API_KEY_COOKIE_NAME = "loags_lostark_api_key_v1";
+const FULL_SNAPSHOT_KEY = "loags.fullSnapshot.v1";
+const FULL_SNAPSHOT_BACKUP_KEY = "loags.fullSnapshot.backup.v1";
+const FULL_SNAPSHOT_DB_KEY = "loags.fullSnapshot.indexedDb.v1";
+const FULL_SNAPSHOT_COOKIE_NAME = "loags_full_snapshot_v1";
+const MAX_COOKIE_VALUE_LENGTH = 3600;
 const LOSTARK_API_BASE = "https://developer-lostark.game.onstove.com";
 const REFRESH_COOLDOWN_SECONDS = 60;
-const APP_VERSION = "v0.1";
+const APP_VERSION = "v1.0";
+const DB_NAME = "loags-storage";
+const DB_STORE_NAME = "snapshots";
+const STORAGE_KEYS = [STORAGE_KEY, STORAGE_BACKUP_KEY];
+const API_KEY_STORAGE_KEYS = [API_KEY_STORAGE_KEY, API_KEY_BACKUP_STORAGE_KEY];
+const FULL_SNAPSHOT_STORAGE_KEYS = [FULL_SNAPSHOT_KEY, FULL_SNAPSHOT_BACKUP_KEY];
 
 const fallbackRaids = [
   {
@@ -96,24 +110,6 @@ const fallbackRaids = [
     membersPerParty: 4,
   },
   {
-    id: "act1_exhard",
-    displayName: "(EX)에기르 (하드)",
-    category: "카제로스 레이드",
-    minItemLevel: 1750,
-    memberCount: 8,
-    partyCount: 2,
-    membersPerParty: 4,
-  },
-  {
-    id: "act1_exnightmare",
-    displayName: "(EX)에기르 (나메)",
-    category: "카제로스 레이드",
-    minItemLevel: 1770,
-    memberCount: 8,
-    partyCount: 2,
-    membersPerParty: 4,
-  },
-  {
     id: "act2_exhard",
     displayName: "(EX)아브렐슈드 (하드)",
     category: "카제로스 레이드",
@@ -148,6 +144,9 @@ const state = {
   parties: [],
   refreshCooldownTimer: null,
 };
+
+let lastNonEmptySnapshot = null;
+let cachedApiKey = "";
 
 const elements = {
   characterSearchForm: document.querySelector("#characterSearchForm"),
@@ -320,19 +319,35 @@ async function lostarkFetch(endpoint) {
 }
 
 function getApiKey() {
-  return (localStorage.getItem(API_KEY_STORAGE_KEY) || elements.apiKeyInput.value || "").replace(/^bearer\s+/i, "").trim();
+  return (
+    cachedApiKey ||
+    readApiKeyFromLocalStorage() ||
+    readCookie(API_KEY_COOKIE_NAME) ||
+    elements.apiKeyInput.value ||
+    ""
+  )
+    .replace(/^bearer\s+/i, "")
+    .trim();
 }
 
-function saveApiKey() {
+async function saveApiKey() {
   const apiKey = elements.apiKeyInput.value.replace(/^bearer\s+/i, "").trim();
   if (!apiKey) {
     elements.statusText.textContent = "저장할 API 키를 입력해주세요.";
     return;
   }
 
-  localStorage.setItem(API_KEY_STORAGE_KEY, apiKey);
+  cachedApiKey = apiKey;
+  const localSaved = writeApiKeyToLocalStorage(apiKey);
+  writeCookie(API_KEY_COOKIE_NAME, apiKey, 365);
+  const dbSaved = await persistValueToIndexedDb(API_KEY_DB_KEY, apiKey);
+  const snapshot = createFullStorageSnapshot();
+  const serializedSnapshot = JSON.stringify(snapshot);
+  const fullLocalSaved = writeFullSnapshotToLocalStorage(serializedSnapshot);
+  writeFullSnapshotToCookie(serializedSnapshot);
+  persistValueToIndexedDb(FULL_SNAPSHOT_DB_KEY, snapshot);
   elements.apiKeyInput.value = apiKey;
-  elements.statusText.textContent = "API 키를 브라우저 로컬 저장소에 저장했습니다.";
+  elements.statusText.textContent = `API 키를 저장했습니다. (${localSaved || fullLocalSaved ? "localStorage" : "localStorage 실패"}, ${dbSaved ? "IndexedDB" : "IndexedDB 실패"}, cookie)`;
 }
 
 function createAccountKey(character, siblings) {
@@ -529,6 +544,7 @@ function bindCardEvents(card) {
     syncCharacterFields(character, {
       displayName: editableName.textContent.trim() || character.originalName,
     });
+    saveState(false);
     renderCharacters();
     renderParties();
     renderGroupList();
@@ -556,6 +572,7 @@ function bindCardEvents(card) {
     syncCharacterFields(character, {
       color: colorPicker.value,
     });
+    saveState(false);
     renderCharacters();
     renderParties();
     renderGroupList();
@@ -602,6 +619,23 @@ function reorderCharacterList(targetName, draggedName) {
   renderCharacters();
 }
 
+function reorderGroups(targetGroupId, draggedGroupId) {
+  if (!targetGroupId || !draggedGroupId || targetGroupId === draggedGroupId) {
+    return;
+  }
+
+  const draggedIndex = state.groups.findIndex((group) => group.id === draggedGroupId);
+  const targetIndex = state.groups.findIndex((group) => group.id === targetGroupId);
+  if (draggedIndex < 0 || targetIndex < 0) {
+    return;
+  }
+
+  const [draggedGroup] = state.groups.splice(draggedIndex, 1);
+  state.groups.splice(targetIndex, 0, draggedGroup);
+  saveState(false);
+  renderGroupList();
+}
+
 function removeCharacter(originalName) {
   state.characters = state.characters.filter((character) => character.originalName !== originalName);
   state.parties.forEach((party) => {
@@ -644,16 +678,49 @@ function renderGroupList() {
 
   elements.groupList.querySelectorAll(".character-card").forEach(bindCardEvents);
 
+  elements.groupList.querySelectorAll("[data-group-drag-handle]").forEach((handle) => {
+    handle.addEventListener("dragstart", (event) => {
+      event.dataTransfer.setData("application/x-loags-group-card", handle.dataset.groupDragHandle);
+    });
+  });
+
+  elements.groupList.querySelectorAll("[data-group-card]").forEach((card) => {
+    card.addEventListener("dragover", (event) => {
+      if (!event.dataTransfer.types.includes("application/x-loags-group-card")) {
+        return;
+      }
+      event.preventDefault();
+      card.classList.add("over");
+    });
+
+    card.addEventListener("dragleave", () => {
+      card.classList.remove("over");
+    });
+
+    card.addEventListener("drop", (event) => {
+      const draggedGroupId = event.dataTransfer.getData("application/x-loags-group-card");
+      if (!draggedGroupId) {
+        return;
+      }
+      event.preventDefault();
+      card.classList.remove("over");
+      reorderGroups(card.dataset.groupCard, draggedGroupId);
+    });
+  });
+
   elements.groupList.querySelectorAll("[data-edit-group]").forEach((button) => {
+    button.addEventListener("dragstart", (event) => event.preventDefault());
     button.addEventListener("click", () => editGroup(button.dataset.editGroup));
   });
 
   elements.groupList.querySelectorAll("[data-delete-group]").forEach((button) => {
+    button.addEventListener("dragstart", (event) => event.preventDefault());
     button.addEventListener("click", () => deleteGroup(button.dataset.deleteGroup));
   });
 
   elements.groupList.querySelectorAll("[data-group-color-button]").forEach((button) => {
     const colorInput = elements.groupList.querySelector(`[data-group-color-input="${button.dataset.groupColorButton}"]`);
+    button.addEventListener("dragstart", (event) => event.preventDefault());
     button.addEventListener("click", () => colorInput.click());
   });
 
@@ -710,8 +777,8 @@ function renderSavedGroup(group) {
     : ["저장된 레이드 정보 없음"];
 
   return `
-    <article class="saved-group-card ${groupSizeClass}" style="--group-bg: ${backgroundColor}; --group-text: ${textColor}; --group-muted: ${mutedColor};">
-      <header class="saved-group-header">
+    <article class="saved-group-card ${groupSizeClass}" data-group-card="${group.id}" style="--group-bg: ${backgroundColor}; --group-text: ${textColor}; --group-muted: ${mutedColor};">
+      <header class="saved-group-header" draggable="true" data-group-drag-handle="${group.id}">
         <div class="saved-group-title-row">
           <h3>${group.name || "이름 없는 그룹"}</h3>
           <p>${raid?.displayName || "알 수 없는 레이드"}</p>
@@ -936,22 +1003,285 @@ function closeGroupModal() {
 
 function saveState(showMessage = true) {
   state.groupName = elements.groupNameInput.value.trim();
-  localStorage.setItem(
-    STORAGE_KEY,
-    JSON.stringify({
-      characters: state.characters,
-      groups: state.groups,
-      activeRaidId: state.activeRaidId,
-      groupName: state.groupName,
-      groupView: state.groupView,
-      draftGroupColor: state.draftGroupColor,
-      parties: state.parties,
-      savedAt: new Date().toISOString(),
-    }),
-  );
-  if (showMessage) {
-    elements.statusText.textContent = "현재 데이터를 저장했습니다.";
+  const snapshot = createStorageSnapshot();
+  const serializedSnapshot = JSON.stringify(snapshot);
+  const fullSnapshot = createFullStorageSnapshot(snapshot);
+  const serializedFullSnapshot = JSON.stringify(fullSnapshot);
+
+  const previousSnapshot = readSnapshotFromLocalStorage() || lastNonEmptySnapshot;
+  if (!hasSnapshotContent(snapshot) && hasSnapshotContent(previousSnapshot)) {
+    if (showMessage) {
+      showToast("빈 데이터가 기존 저장 데이터를 덮어쓰지 않도록 저장을 건너뛰었습니다.");
+    }
+    return false;
   }
+
+  const localStorageSaved = writeSnapshotToLocalStorage(serializedSnapshot);
+  const fullLocalStorageSaved = writeFullSnapshotToLocalStorage(serializedFullSnapshot);
+  writeFullSnapshotToCookie(serializedFullSnapshot);
+  if (!localStorageSaved) {
+    showToast("브라우저 localStorage 저장에 실패했습니다. IndexedDB 백업 저장을 시도합니다.");
+  }
+
+  if (hasSnapshotContent(snapshot)) {
+    lastNonEmptySnapshot = snapshot;
+  }
+
+  persistSnapshotToIndexedDb(snapshot).then((indexedDbSaved) => {
+    persistValueToIndexedDb(FULL_SNAPSHOT_DB_KEY, fullSnapshot);
+    if (showMessage) {
+      const localStatus = localStorageSaved || fullLocalStorageSaved ? "localStorage" : "localStorage 실패";
+      const dbStatus = indexedDbSaved ? "IndexedDB" : "IndexedDB 실패";
+      elements.statusText.textContent = `현재 데이터를 저장했습니다. (${localStatus}, ${dbStatus})`;
+    }
+  });
+
+  if (showMessage) {
+    elements.statusText.textContent = "현재 데이터를 저장하고 있습니다.";
+  }
+  return true;
+}
+
+function createStorageSnapshot() {
+  return {
+    version: APP_VERSION,
+    characters: state.characters,
+    groups: state.groups,
+    activeRaidId: state.activeRaidId,
+    groupName: state.groupName,
+    groupView: state.groupView,
+    draftGroupColor: state.draftGroupColor,
+    parties: state.parties,
+    savedAt: new Date().toISOString(),
+  };
+}
+
+function createFullStorageSnapshot(snapshot = createStorageSnapshot()) {
+  return {
+    version: APP_VERSION,
+    apiKey: getApiKey(),
+    appData: snapshot,
+    savedAt: new Date().toISOString(),
+  };
+}
+
+function readSnapshotFromLocalStorage() {
+  for (const key of STORAGE_KEYS) {
+    const snapshot = readSnapshotFromLocalStorageKey(key);
+    if (snapshot) {
+      return snapshot;
+    }
+  }
+
+  return null;
+}
+
+function readFullSnapshotFromLocalStorage() {
+  for (const key of FULL_SNAPSHOT_STORAGE_KEYS) {
+    const snapshot = readSnapshotFromLocalStorageKey(key);
+    if (snapshot) {
+      return snapshot;
+    }
+  }
+
+  return null;
+}
+
+function readSnapshotFromLocalStorageKey(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSnapshotToLocalStorage(serializedSnapshot) {
+  let savedAnyStorage = false;
+
+  for (const key of STORAGE_KEYS) {
+    try {
+      localStorage.setItem(key, serializedSnapshot);
+      if (localStorage.getItem(key) === serializedSnapshot) {
+        savedAnyStorage = true;
+      }
+    } catch {
+      // Try the next storage key before falling back to IndexedDB.
+    }
+  }
+
+  return savedAnyStorage;
+}
+
+function writeFullSnapshotToLocalStorage(serializedSnapshot) {
+  let savedAnyStorage = false;
+
+  for (const key of FULL_SNAPSHOT_STORAGE_KEYS) {
+    try {
+      localStorage.setItem(key, serializedSnapshot);
+      if (localStorage.getItem(key) === serializedSnapshot) {
+        savedAnyStorage = true;
+      }
+    } catch {
+      // IndexedDB remains the secondary full-snapshot store.
+    }
+  }
+
+  return savedAnyStorage;
+}
+
+function writeFullSnapshotToCookie(serializedSnapshot) {
+  if (serializedSnapshot.length > MAX_COOKIE_VALUE_LENGTH) {
+    return false;
+  }
+
+  writeCookie(FULL_SNAPSHOT_COOKIE_NAME, serializedSnapshot, 365);
+  return readCookie(FULL_SNAPSHOT_COOKIE_NAME) === serializedSnapshot;
+}
+
+function readFullSnapshotFromCookie() {
+  const rawSnapshot = readCookie(FULL_SNAPSHOT_COOKIE_NAME);
+  if (!rawSnapshot) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(rawSnapshot);
+  } catch {
+    return null;
+  }
+}
+
+function readApiKeyFromLocalStorage() {
+  for (const key of API_KEY_STORAGE_KEYS) {
+    try {
+      const apiKey = localStorage.getItem(key);
+      if (apiKey) {
+        return apiKey;
+      }
+    } catch {
+      // Continue to the next backup source.
+    }
+  }
+
+  return "";
+}
+
+function writeApiKeyToLocalStorage(apiKey) {
+  let savedAnyStorage = false;
+
+  for (const key of API_KEY_STORAGE_KEYS) {
+    try {
+      localStorage.setItem(key, apiKey);
+      if (localStorage.getItem(key) === apiKey) {
+        savedAnyStorage = true;
+      }
+    } catch {
+      // Continue to IndexedDB and cookie backup sources.
+    }
+  }
+
+  return savedAnyStorage;
+}
+
+function writeCookie(name, value, days) {
+  const maxAge = days * 24 * 60 * 60;
+  const secure = window.location.protocol === "https:" ? "; secure" : "";
+  document.cookie = `${name}=${encodeURIComponent(value)}; max-age=${maxAge}; path=/; samesite=lax${secure}`;
+}
+
+function readCookie(name) {
+  const prefix = `${name}=`;
+  const cookie = document.cookie
+    .split(";")
+    .map((item) => item.trim())
+    .find((item) => item.startsWith(prefix));
+
+  return cookie ? decodeURIComponent(cookie.slice(prefix.length)) : "";
+}
+
+function deleteCookie(name) {
+  document.cookie = `${name}=; max-age=0; path=/; samesite=lax`;
+  document.cookie = `${name}=; max-age=0; path=/; samesite=lax; secure`;
+}
+
+function hasSnapshotContent(snapshot) {
+  if (!snapshot) {
+    return false;
+  }
+
+  return Boolean((snapshot.characters && snapshot.characters.length) || (snapshot.groups && snapshot.groups.length));
+}
+
+function openLoagsDb() {
+  return new Promise((resolve, reject) => {
+    if (!("indexedDB" in window)) {
+      reject(new Error("IndexedDB is not available"));
+      return;
+    }
+
+    const request = indexedDB.open(DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(DB_STORE_NAME);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function persistValueToIndexedDb(key, value) {
+  try {
+    const db = await openLoagsDb();
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction(DB_STORE_NAME, "readwrite");
+      transaction.objectStore(DB_STORE_NAME).put(value, key);
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error);
+    });
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readValueFromIndexedDb(key) {
+  try {
+    const db = await openLoagsDb();
+    const value = await new Promise((resolve, reject) => {
+      const transaction = db.transaction(DB_STORE_NAME, "readonly");
+      const request = transaction.objectStore(DB_STORE_NAME).get(key);
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => reject(request.error);
+    });
+    db.close();
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+async function deleteValueFromIndexedDb(key) {
+  try {
+    const db = await openLoagsDb();
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction(DB_STORE_NAME, "readwrite");
+      transaction.objectStore(DB_STORE_NAME).delete(key);
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error);
+    });
+    db.close();
+  } catch {
+    // No stored value to delete.
+  }
+}
+
+async function persistSnapshotToIndexedDb(snapshot) {
+  return persistValueToIndexedDb(STORAGE_KEY, snapshot);
+}
+
+async function readSnapshotFromIndexedDb() {
+  return readValueFromIndexedDb(STORAGE_KEY);
 }
 
 function saveGroup() {
@@ -1005,15 +1335,38 @@ function deleteGroup(groupId) {
   elements.statusText.textContent = `${group?.name || "그룹"}을 삭제했습니다.`;
 }
 
-function restoreState() {
-  const raw = localStorage.getItem(STORAGE_KEY);
-  if (!raw) {
+async function restoreState() {
+  let saved = null;
+  let source = "localStorage";
+  saved = readSnapshotFromLocalStorage();
+
+  if (!saved) {
+    const fullSnapshot = readFullSnapshotFromLocalStorage() || (await readValueFromIndexedDb(FULL_SNAPSHOT_DB_KEY)) || readFullSnapshotFromCookie();
+    if (fullSnapshot?.appData) {
+      saved = fullSnapshot.appData;
+      source = "fullSnapshot";
+      if (fullSnapshot.apiKey && !cachedApiKey) {
+        cachedApiKey = String(fullSnapshot.apiKey).replace(/^bearer\s+/i, "").trim();
+        elements.apiKeyInput.value = cachedApiKey;
+        writeApiKeyToLocalStorage(cachedApiKey);
+        writeCookie(API_KEY_COOKIE_NAME, cachedApiKey, 365);
+        persistValueToIndexedDb(API_KEY_DB_KEY, cachedApiKey);
+      }
+    }
+  }
+
+  if (!saved) {
+    saved = await readSnapshotFromIndexedDb();
+    source = "IndexedDB";
+  }
+
+  if (!saved) {
+    renderAll();
     elements.statusText.textContent = "저장된 그룹 구성이 없습니다.";
     return;
   }
 
   try {
-    const saved = JSON.parse(raw);
     state.characters = saved.characters || [];
     state.groups = saved.groups || [];
     state.activeRaidId = saved.activeRaidId || state.activeRaidId;
@@ -1022,15 +1375,55 @@ function restoreState() {
     state.draftGroupColor = saved.draftGroupColor || "#20252e";
     state.parties = saved.parties || createEmptyParties(getActiveRaid());
     elements.groupNameInput.value = state.groupName;
+    if (hasSnapshotContent(saved)) {
+      lastNonEmptySnapshot = saved;
+      writeSnapshotToLocalStorage(JSON.stringify(saved));
+      persistSnapshotToIndexedDb(saved);
+      const fullSnapshot = createFullStorageSnapshot(saved);
+      const serializedFullSnapshot = JSON.stringify(fullSnapshot);
+      writeFullSnapshotToLocalStorage(serializedFullSnapshot);
+      writeFullSnapshotToCookie(serializedFullSnapshot);
+      persistValueToIndexedDb(FULL_SNAPSHOT_DB_KEY, fullSnapshot);
+    }
     renderAll();
-    elements.statusText.textContent = "저장된 그룹 구성을 불러왔습니다.";
+    elements.statusText.textContent = `저장된 데이터를 불러왔습니다. 캐릭터 ${state.characters.length}명, 그룹 ${state.groups.length}개 (${source})`;
   } catch {
+    renderAll();
     elements.statusText.textContent = "저장 데이터를 불러올 수 없습니다.";
   }
 }
 
+async function restoreApiKey() {
+  const fullSnapshot = readFullSnapshotFromLocalStorage() || (await readValueFromIndexedDb(FULL_SNAPSHOT_DB_KEY)) || readFullSnapshotFromCookie();
+  const apiKey = readApiKeyFromLocalStorage() || (await readValueFromIndexedDb(API_KEY_DB_KEY)) || readCookie(API_KEY_COOKIE_NAME) || fullSnapshot?.apiKey;
+  if (!apiKey) {
+    cachedApiKey = "";
+    elements.apiKeyInput.value = "";
+    return;
+  }
+
+  cachedApiKey = String(apiKey).replace(/^bearer\s+/i, "").trim();
+  elements.apiKeyInput.value = cachedApiKey;
+  writeApiKeyToLocalStorage(cachedApiKey);
+  writeCookie(API_KEY_COOKIE_NAME, cachedApiKey, 365);
+  persistValueToIndexedDb(API_KEY_DB_KEY, cachedApiKey);
+  if (fullSnapshot?.appData) {
+    const nextFullSnapshot = JSON.stringify({
+      ...fullSnapshot,
+      apiKey: cachedApiKey,
+      savedAt: new Date().toISOString(),
+    });
+    writeFullSnapshotToLocalStorage(nextFullSnapshot);
+    writeFullSnapshotToCookie(nextFullSnapshot);
+  }
+}
+
 function resetState() {
-  localStorage.removeItem(STORAGE_KEY);
+  STORAGE_KEYS.forEach((key) => localStorage.removeItem(key));
+  FULL_SNAPSHOT_STORAGE_KEYS.forEach((key) => localStorage.removeItem(key));
+  deleteCookie(FULL_SNAPSHOT_COOKIE_NAME);
+  deleteSnapshotFromIndexedDb();
+  lastNonEmptySnapshot = null;
   state.characters = [];
   state.groups = [];
   state.groupName = "";
@@ -1040,6 +1433,12 @@ function resetState() {
   elements.groupNameInput.value = "";
   state.parties = createEmptyParties(getActiveRaid());
   renderAll();
+}
+
+async function deleteSnapshotFromIndexedDb() {
+  await deleteValueFromIndexedDb(STORAGE_KEY);
+  await deleteValueFromIndexedDb(STORAGE_BACKUP_KEY);
+  await deleteValueFromIndexedDb(FULL_SNAPSHOT_DB_KEY);
 }
 
 function bindEvents() {
@@ -1058,6 +1457,7 @@ function bindEvents() {
         displayName: sameInfoCharacter?.displayName || character.displayName,
         color: sameInfoCharacter?.color || character.color,
       });
+      saveState(false);
       elements.statusText.textContent = `${character.originalName} 캐릭터를 추가했습니다.`;
     } else {
       elements.statusText.textContent = `${character.originalName} 캐릭터는 이미 추가되어 있습니다.`;
@@ -1072,6 +1472,7 @@ function bindEvents() {
 
   elements.groupNameInput.addEventListener("input", () => {
     state.groupName = elements.groupNameInput.value;
+    saveState(false);
   });
 
   elements.saveButton.addEventListener("click", saveState);
@@ -1085,7 +1486,9 @@ function bindEvents() {
   });
   elements.saveApiKeyButton.addEventListener("click", saveApiKey);
   elements.refreshCharactersButton.addEventListener("click", refreshCharacters);
-  elements.restoreButton.addEventListener("click", restoreState);
+  elements.restoreButton.addEventListener("click", () => {
+    restoreState();
+  });
   elements.resetButton.addEventListener("click", resetState);
   elements.groupViewButtons.forEach((button) => {
     button.addEventListener("click", () => {
@@ -1125,12 +1528,20 @@ function drawCanvas() {
 
 async function init() {
   drawCanvas();
-  elements.apiKeyInput.value = localStorage.getItem(API_KEY_STORAGE_KEY) || "";
   await loadRaidPresets();
+  await restoreApiKey();
   state.parties = createEmptyParties(getActiveRaid());
   bindEvents();
-  renderAll();
-  restoreState();
+  await restoreState();
+  saveState(false);
+  window.addEventListener("beforeunload", () => {
+    saveState(false);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      saveState(false);
+    }
+  });
 }
 
 window.addEventListener("resize", drawCanvas);

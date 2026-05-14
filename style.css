@@ -570,12 +570,23 @@ select:focus {
   grid-column: span 1;
 }
 
+.saved-group-card.over {
+  outline: 2px solid rgba(95, 191, 180, 0.7);
+  outline-offset: 2px;
+}
+
 .saved-group-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   min-width: 0;
+  cursor: grab;
+  user-select: none;
+}
+
+.saved-group-header:active {
+  cursor: grabbing;
 }
 
 .saved-group-title-row {
