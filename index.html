@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>로스트아크 레이드 그룹 세팅</title>
+    <link rel="stylesheet" href="./style.css?v=0.3" />
+  </head>
+  <body>
+    <canvas id="sceneCanvas" aria-hidden="true"></canvas>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <main class="app-shell">
+      <header class="app-header">
+        <div>
+          <p class="eyebrow">LOAGS</p>
+          <h1>로스트아크 레이드 그룹 세팅</h1>
+        </div>
+        <div class="header-actions">
+          <label class="api-key-field" for="apiKeyInput">
+            <span>API 키</span>
+            <input id="apiKeyInput" type="password" autocomplete="off" placeholder="Lost Ark JWT" />
+          </label>
+          <button class="ghost-button" id="saveApiKeyButton" type="button">키 저장</button>
+          <button class="ghost-button" id="restoreButton" type="button">불러오기</button>
+          <button class="danger-button" id="resetButton" type="button">초기화</button>
+          <button class="primary-button" id="saveButton" type="button">저장</button>
+        </div>
+      </header>
+
+      <div class="workspace-grid">
+        <section class="character-field" aria-labelledby="characterFieldTitle">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">Character Field</p>
+              <h2 id="characterFieldTitle">캐릭터 필드</h2>
+            </div>
+            <form class="search-form" id="characterSearchForm">
+              <label class="field-label" for="characterNameInput">닉네임</label>
+              <input id="characterNameInput" name="characterName" type="search" autocomplete="off" placeholder="캐릭터 닉네임" />
+              <button class="primary-button" type="submit">검색</button>
+              <button class="ghost-button" id="refreshCharactersButton" type="button">갱신</button>
+            </form>
+          </div>
+
+          <div class="character-board">
+            <div class="board-meta">
+              <span id="characterCount">0명</span>
+              <span id="statusText">검색한 캐릭터가 이곳에 블럭으로 배치됩니다.</span>
+            </div>
+            <div class="character-list" id="characterList" aria-label="캐릭터 블럭 필드"></div>
+          </div>
+        </section>
+
+        <section class="group-field" aria-labelledby="groupFieldTitle">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">Group Field</p>
+              <h2 id="groupFieldTitle">그룹 필드</h2>
+            </div>
+            <div class="group-tabs" role="tablist" aria-label="그룹 화면 선택">
+              <button class="tab-button active" id="groupListTab" type="button" data-group-view="list">그룹목록</button>
+              <button class="tab-button" id="groupCreateTab" type="button" data-group-view="create">그룹생성</button>
+            </div>
+          </div>
+
+          <div class="group-view active" id="groupListView">
+            <div class="group-list" id="groupList" aria-label="생성한 그룹 목록"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <div class="modal-backdrop" id="groupModal" aria-hidden="true">
+      <section class="group-modal" role="dialog" aria-modal="true" aria-labelledby="groupModalTitle">
+        <header class="group-modal-header">
+          <h2 id="groupModalTitle">그룹 생성</h2>
+          <button class="modal-close" id="closeGroupModalButton" type="button" aria-label="닫기">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            </svg>
+          </button>
+        </header>
+        <div class="modal-body">
+          <label class="field-label" for="raidSelect">레이드</label>
+          <select id="raidSelect"></select>
+          <label class="field-label" for="groupNameInput">그룹 이름</label>
+          <input id="groupNameInput" type="text" placeholder="예: 지평 3" />
+        </div>
+        <footer class="modal-actions">
+          <button class="ghost-button" id="cancelGroupModalButton" type="button">취소</button>
+          <button class="primary-button" id="saveGroupButton" type="button">확인</button>
+        </footer>
+      </section>
+    </div>
+
+    <script src="./app.js?v=0.3"></script>
+  </body>
+</html>
